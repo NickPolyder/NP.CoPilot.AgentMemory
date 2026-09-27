@@ -51,6 +51,27 @@ or updating it; it installs the command once with uv, then restart Copilot CLI.
 See [session inbox notifier](docs/features/session-inbox-notifier.md)
 for the settings and token-use behaviour.
 
+### Troubleshooting
+
+If the CLI repeatedly logs `spawn np-agent-memory ENOENT`, the notifier has
+not been configured with its persistent executable path.
+The setup script requires [`uv`](https://docs.astral.sh/uv/) on `PATH`; install
+it first if `uv --version` fails:
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+```
+
+Then, from the installed plugin directory, run:
+
+```powershell
+./install-inbox-notifier.ps1
+```
+
+The script installs the `np-agent-memory` uv tool and writes its absolute
+executable path to `$HOME\.copilot\np-agent-memory\settings.json`.
+Run `/clear` or restart Copilot CLI after it completes.
+
 ## Where to start
 
 1. Read [`docs/PLAN.md`](docs/PLAN.md) end-to-end.

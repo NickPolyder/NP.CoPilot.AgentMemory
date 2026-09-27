@@ -75,3 +75,26 @@ plugin's installed directory:
 This installs the uv tool and records its executable path without copying or
 relocating the bundled extension. Restart Copilot CLI, or run `/clear`, after
 configuration.
+
+## Troubleshooting
+
+### Repeated `spawn np-agent-memory ENOENT` warnings
+
+The notifier cannot find its polling executable because the persistent uv tool
+has not been installed or its absolute path is absent from the settings file.
+The setup script requires [`uv`](https://docs.astral.sh/uv/) on `PATH`; install
+it first if `uv --version` fails:
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+```
+
+Then, from the installed plugin directory, run:
+
+```powershell
+./install-inbox-notifier.ps1
+```
+
+The script installs the `np-agent-memory` uv tool and writes its absolute
+executable path to `$HOME\.copilot\np-agent-memory\settings.json`.
+Run `/clear` or restart Copilot CLI after it completes.

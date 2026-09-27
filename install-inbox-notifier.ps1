@@ -72,7 +72,7 @@ if ($null -eq $settings) {
 }
 
 if (
-    -not $settings.ContainsKey('inboxNotifier') -or
+    -not $settings.Contains('inboxNotifier') -or
     $settings['inboxNotifier'] -isnot [System.Collections.IDictionary]
 ) {
     $settings['inboxNotifier'] = [ordered]@{}
