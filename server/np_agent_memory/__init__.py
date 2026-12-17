@@ -6,4 +6,4 @@ they pass, and exposes ``agent_register`` / ``agent_describe`` /
 ``agent_add_alias``.
 """
 
-__version__ = "0.9.5"
+__version__ = "0.10.0"
