@@ -60,17 +60,26 @@ On your **first turn** of every session:
 $agentCwd = git rev-parse --show-toplevel
 ```
 
-Then register yourself once (safe to call every session — it's idempotent and
+Then start your session with one call (safe every session — it's idempotent and
 never clears fields you omit):
 
 ```text
-agent_register(
+session_start(
   agent_cwd  = "<the path above>",
+  limit      = 10,                           # per list: notes, todos, messages
   name       = "backend-developer",          # optional; see note below
   workstream = "np-agent-memory",            # optional grouping label
   description = "Implements the MCP server"   # optional, one line
 )
 ```
+
+It registers you (same rules as `agent_register`) and returns your identity,
+`counts` (open todos / active blockers / unread messages), `open_todos`
+(title, status and priority), `recent_notes`, `unread_inbox` and
+`latest_handover` (summary only). Text is clipped to 280-char previews;
+`*_truncated` marks clipped fields and `more_todos`, `more_notes` and
+`more_inbox` indicate additional items. Use `todo_list` for more todos. It
+does not mark messages read.
 
 > **Naming:** if you omit `name`, the server defaults it to your working
 > directory's own name (e.g. `NP.CoPilot.AgentMemory`) on first registration.
@@ -82,13 +91,12 @@ agent_register(
 > session can't make your identity drift. To actually change your name, the
 > user must ask for it, and you call `agent_rename(agent_cwd, name)`.
 
-Then orient yourself before doing work:
+Only when you need more than the previews:
 
 ```text
-agent_describe(agent_cwd)        # open_todos / active_blockers / unread_messages
-memory_query(agent_cwd, limit=20)  # your recent timeline, newest first
-inbox_check(agent_cwd, limit=20)   # messages other agents left you
-handover_latest(agent_cwd)         # your last session's handover, if any
+memory_query(agent_cwd, limit=20, full=true)  # full note text / more pages
+inbox_check(agent_cwd, limit=20, full=true)   # full message bodies / more pages
+handover_latest(agent_cwd, full=true)         # your last handover's body
 ```
 
 If you moved/renamed the repo, call `agent_add_alias(old_path, new_path)`
@@ -108,6 +116,7 @@ truncated — pass `full=true` to get the untruncated value.
 
 | Tool | What it does |
 |------|--------------|
+| `session_start(agent_cwd, limit, name?, workstream?, description?)` | **Use at session start.** Registers you (as `agent_register`) and returns counts, open todos, recent notes, unread messages and latest handover summary as compact previews, in one call. |
 | `agent_register(agent_cwd, name?, workstream?, description?)` | Register/refresh you for this repo root. Idempotent. `name` defaults to the directory name on first call and is **sticky** thereafter — passing a different `name` later is ignored. It never revives a soft-deleted agent; use `agent_unpurge` explicitly. |
 | `agent_describe(agent_cwd)` | Your metadata + counts of open todos, active blockers, unread messages. |
 | `agent_rename(agent_cwd, name)` | Explicitly change your stored name. The **only** way to rename after first registration — use it only when the user asks. |

@@ -224,6 +224,31 @@ def list_todos(
     return {"todos": todos, "count": len(todos), "next_cursor": next_cursor}
 
 
+def open_todo_preview(
+    conn: sqlite3.Connection, *, agent_cwd: str, limit: int
+) -> dict[str, Any]:
+    """Return a compact recent window of open todos and whether more exist."""
+    limit = clamp_limit(limit)
+    canonical = canonicalize_agent_cwd(agent_cwd)
+
+    def _work(c: sqlite3.Connection) -> list[sqlite3.Row]:
+        agent_id = require_agent_id(c, canonical)
+        return c.execute(
+            "SELECT id, title, status, priority FROM todos "
+            "WHERE agent_id = ? AND status IN ('pending', 'in_progress', 'blocked') "
+            "ORDER BY created_at DESC, id DESC LIMIT ?",
+            (agent_id, limit + 1),
+        ).fetchall()
+
+    rows = run_in_read_txn(conn, _work)
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    return {
+        "todos": [dict(row) for row in rows],
+        "more": has_more,
+    }
+
+
 def update_todo(
     conn: sqlite3.Connection,
     *,

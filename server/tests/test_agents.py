@@ -1150,6 +1150,7 @@ class TestToolRegistration:
         } <= names
         assert {"inbox_send", "inbox_check", "inbox_ack"} <= names
         assert "memory_backup_now" in names
+        assert "session_start" in names
 
     def test_enum_params_publish_json_schema_enums_and_descriptions(self) -> None:
         """Enum/confusable params must reach the client schema so agents pick

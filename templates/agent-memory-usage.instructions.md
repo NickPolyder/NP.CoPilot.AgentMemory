@@ -7,12 +7,12 @@ applyTo: '**'
 On your **first turn** each session, register and orient yourself:
 
 1. Resolve your canonical root: `git rev-parse --show-toplevel`.
-2. `np-agent-memory-agent_register(name="<this-agent>", agent_cwd=<root>,
-   workstream="<workstream>")` — idempotent; safe every session.
-3. `np-agent-memory-agent_describe(agent_cwd)` for open todos / blockers /
-   unread messages, `np-agent-memory-memory_query(agent_cwd, limit=20)` for your
-   recent timeline, and `np-agent-memory-inbox_check(agent_cwd, limit=20)` for
-   messages from other agents.
+2. `np-agent-memory-session_start(agent_cwd=<root>, limit=10,
+   name="<this-agent>", workstream="<workstream>")` — idempotent; safe every
+   session. One call registers you and returns open-work counts, your recent
+   notes, open todos, unread messages and your latest handover summary as short
+   previews. Use `todo_list` for more todos, and `memory_query` / `inbox_check` /
+   `handover_latest` with `full=true` only when you need complete text or pages.
 
 During the session:
 
