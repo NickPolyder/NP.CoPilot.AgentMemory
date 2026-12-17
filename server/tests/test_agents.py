@@ -1204,6 +1204,45 @@ class TestToolRegistration:
             "body_md",
         ]
 
+    def test_advertised_metadata_is_compacted(self) -> None:
+        """Docstring Args/Returns, pydantic titles and nullable anyOfs are
+        stripped from what clients see, without losing params or prose."""
+        from mcp.server.fastmcp import FastMCP
+
+        probe = FastMCP(name="probe")
+        register_all_tools(probe)
+        import anyio
+
+        tools = {t.name: t for t in anyio.run(probe.list_tools)}
+        for tool in tools.values():
+            assert "Args:" not in (tool.description or "")
+            assert "Returns:" not in (tool.description or "")
+            assert "title" not in tool.inputSchema
+            for prop in tool.inputSchema["properties"].values():
+                assert "title" not in prop
+                assert {"type": "null"} not in prop.get("anyOf", [])
+
+        # A parameter literally named "title" must survive title-stripping.
+        assert "title" in tools["todo_add"].inputSchema["properties"]
+        # Behavioural guidance in docstring prose is kept.
+        assert "confirm with" in tools["memory_delete"].description
+        topic = tools["memory_query"].inputSchema["properties"]["topic"]
+        assert topic["type"] == "string"
+        assert "default" not in topic
+
+    def test_compacted_optional_param_still_accepts_null(self) -> None:
+        """Validation uses the pydantic arg model, so explicit null still works."""
+        from mcp.server.fastmcp import FastMCP
+
+        probe = FastMCP(name="probe")
+        register_all_tools(probe)
+        tool = probe._tool_manager.get_tool("memory_query")
+        assert tool is not None
+        parsed = tool.fn_metadata.arg_model.model_validate(
+            {"agent_cwd": "x", "limit": 1, "topic": None}
+        )
+        assert parsed.topic is None
+
     def test_new_tools_advertise_params_in_schema(self) -> None:
         """blocker_escalate, handover_quarantined, and handover_claim must expose
         their key parameters in the JSON input_schema so agents can use them
