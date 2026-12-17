@@ -26,7 +26,11 @@ During the session:
   `np-agent-memory-agent_list` to discover which peers are registered.
 
 At session end, save a handover with `np-agent-memory-handover_save` (or run the
-`handover-report` skill). Do not write handover markdown files.
+`handover-report` skill). Do not create unsolicited or duplicate per-session
+handover Markdown exports. This does not prohibit truthful updates to existing
+project-required or cross-agent records (including Markdown handovers), or a
+new artifact explicitly required by the user, project policy, or active workflow.
+Keep session persistence in the plugin; prefer references over duplicate timelines.
 
 See the bundled **agent-memory** skill for the full tool reference and the
 `agent_cwd` contract.

@@ -26,7 +26,7 @@ param(
     # When set, also copy templates\agent-memory-usage.instructions.md into
     # ~/.copilot/instructions/ so every repo opts into agent-memory by default.
     # Idempotent: skips an existing identical file; use -Force to overwrite a
-    # divergent one.
+    # divergent one (the previous copy is kept as a timestamped .bak).
     [switch]$InstallGlobalInstruction,
     [switch]$Force
 )
@@ -222,12 +222,20 @@ if ($InstallGlobalInstruction) {
         if ($sourceHash -eq $targetHash) {
             Write-Host "✅ Global instruction already up to date: $targetFile"
         } elseif ($Force) {
+            # Keep the user's divergent copy recoverable. The suffix keeps it out
+            # of Copilot's *.instructions.md discovery.
+            $stamp      = Get-Date -Format 'yyyyMMdd-HHmmss'
+            $backupFile = "$targetFile.bak-$stamp"
+            Copy-Item -LiteralPath $targetFile -Destination $backupFile
             Copy-Item -LiteralPath $templateFile -Destination $targetFile -Force
             Write-Host "♻  Global instruction overwritten (-Force): $targetFile"
+            Write-Host "   Previous copy backed up to: $backupFile"
         } else {
             Write-Host "⚠  Global instruction exists and differs from the template:"
             Write-Host "     $targetFile"
-            Write-Host "   Re-run with -Force to overwrite it."
+            Write-Host "   Review the difference with:"
+            Write-Host "     git diff --no-index -- `"$targetFile`" `"$templateFile`""
+            Write-Host "   Re-run with -Force to overwrite it (a timestamped backup is kept)."
         }
     } else {
         Copy-Item -LiteralPath $templateFile -Destination $targetFile
