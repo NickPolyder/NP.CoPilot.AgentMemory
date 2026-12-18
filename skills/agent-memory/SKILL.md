@@ -200,7 +200,8 @@ crash-safe claim → ack protocol:
 | `handover_claim(consumer_id, limit, stale_minutes?, full?)` | Claim a batch of unconsumed handovers (stamps `claimed_by`). Returns full `body_md` by default; pass `full=false` to truncate. |
 | `handover_ack(consumer_id, ids)` | Mark claimed handovers consumed (after they're safely stored). |
 | `handover_release(consumer_id, ids, last_error?)` | Release claims for retry without waiting for the stale timeout. A release at/beyond the attempt cap **quarantines** the handover (terminal dead-letter); reported in `quarantined_ids`. |
-| `handover_quarantined(limit, cursor?, full?)` | List dead-lettered handovers (those that exhausted claim attempts) for triage, with `last_error`/`quarantined_at`. Newest-first. |
+| `handover_quarantined(limit, cursor?, full?, include_closed?)` | List dead-lettered handovers (those that exhausted claim attempts) for triage, with `last_error`/`quarantined_at`. Newest-first. Closed records are hidden unless `include_closed=true`. |
+| `handover_close_quarantined(consumer_id, handover_id, replacement_handover_id, reason)` | Archive a quarantined handover after a corrected replacement (from any agent) was acked by the same consumer. Keeps the original body, metadata and error history. Repeating the same close is a no-op; a conflicting close is rejected. Only call it when the user or the consumer's workflow explicitly asks for it. |
 
 ## Server-scoped
 

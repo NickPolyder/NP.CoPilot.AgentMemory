@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Generator
 from pathlib import Path
@@ -19,6 +20,7 @@ from np_agent_memory.tools.handovers import (
     _MAX_SUMMARY_LEN,
     ack_handovers,
     claim_handovers,
+    close_quarantined_handover,
     export_handover,
     latest_handover,
     list_quarantined_handovers,
@@ -349,6 +351,199 @@ class TestQuarantine:
             cursor = page["next_cursor"]
         assert page["next_cursor"] is None
         assert sorted(seen) == sorted(ids)
+
+
+class TestCloseQuarantined:
+    """Archive a dead-lettered handover once its corrected replacement is acked."""
+
+    def _quarantine(self, conn: sqlite3.Connection, cwd: str, consumer: str) -> str:
+        hid = save_handover(
+            conn,
+            agent_cwd=cwd,
+            summary="broken",
+            body_md="bad body",
+            metadata={"k": "v"},
+        )["id"]
+        claim_handovers(conn, consumer_id=consumer, limit=10)
+        conn.execute(
+            "update handovers set attempt_count = ? where id = ?",
+            (_MAX_CLAIM_ATTEMPTS, hid),
+        )
+        out = release_handovers(
+            conn, consumer_id=consumer, ids=[hid], last_error="parse failed"
+        )
+        assert out["quarantined_ids"] == [hid]
+        return hid
+
+    def _replacement(
+        self, conn: sqlite3.Connection, cwd: str, consumer: str, *, ack: bool = True
+    ) -> str:
+        rid = save_handover(conn, agent_cwd=cwd, summary="fixed", body_md="good")["id"]
+        claim_handovers(conn, consumer_id=consumer, limit=10)
+        if ack:
+            ack_handovers(conn, consumer_id=consumer, ids=[rid])
+        return rid
+
+    def _close(self, conn: sqlite3.Connection, hid: str, rid: str, **kw: str) -> dict:
+        args = {"consumer_id": "ingest", "reason": "replaced by corrected handover"}
+        args.update(kw)
+        return close_quarantined_handover(
+            conn, handover_id=hid, replacement_handover_id=rid, **args
+        )
+
+    def test_close_archives_and_retains_history(
+        self, db_conn: sqlite3.Connection, agent_cwd: str
+    ) -> None:
+        hid = self._quarantine(db_conn, agent_cwd, "ingest")
+        rid = self._replacement(db_conn, agent_cwd, "ingest")
+
+        out = self._close(db_conn, hid, rid)
+
+        assert out["status"] == "closed"
+        assert out["id"] == hid
+        assert out["replacement_handover_id"] == rid
+        assert out["closed_by"] == "ingest"
+        assert out["close_reason"] == "replaced by corrected handover"
+        assert out["closed_at"]
+        row = db_conn.execute(
+            "select summary, body_md, metadata_json, attempt_count, last_error, "
+            "quarantined_at, claimed_by, consumed_at from handovers where id = ?",
+            (hid,),
+        ).fetchone()
+        assert row["summary"] == "broken"
+        assert row["body_md"] == "bad body"
+        assert json.loads(row["metadata_json"]) == {"k": "v"}
+        assert row["attempt_count"] == _MAX_CLAIM_ATTEMPTS
+        assert row["last_error"] == "parse failed"
+        assert row["quarantined_at"] is not None
+        assert row["claimed_by"] == "ingest"
+        assert row["consumed_at"] is None
+
+    def test_listing_hides_closed_unless_requested(
+        self, db_conn: sqlite3.Connection, agent_cwd: str
+    ) -> None:
+        open_id = self._quarantine(db_conn, agent_cwd, "ingest")
+        closed_id = self._quarantine(db_conn, agent_cwd, "ingest")
+        rid = self._replacement(db_conn, agent_cwd, "ingest")
+        self._close(db_conn, closed_id, rid)
+
+        default = list_quarantined_handovers(db_conn, limit=10)
+        assert [h["id"] for h in default["handovers"]] == [open_id]
+        assert default["handovers"][0]["closed_at"] is None
+
+        audit = list_quarantined_handovers(db_conn, limit=10, include_closed=True)
+        by_id = {h["id"]: h for h in audit["handovers"]}
+        assert set(by_id) == {open_id, closed_id}
+        assert by_id[closed_id]["replacement_handover_id"] == rid
+        assert by_id[closed_id]["close_reason"] == "replaced by corrected handover"
+
+        seen, cursor = [], None
+        for _ in range(2):
+            page = list_quarantined_handovers(
+                db_conn, limit=1, cursor=cursor, include_closed=True
+            )
+            seen += [h["id"] for h in page["handovers"]]
+            cursor = page["next_cursor"]
+        assert cursor is None and sorted(seen) == sorted([open_id, closed_id])
+
+    def test_repeat_is_idempotent_and_conflicts_rejected(
+        self, db_conn: sqlite3.Connection, agent_cwd: str
+    ) -> None:
+        hid = self._quarantine(db_conn, agent_cwd, "ingest")
+        rid = self._replacement(db_conn, agent_cwd, "ingest")
+        first = self._close(db_conn, hid, rid)
+
+        again = self._close(db_conn, hid, rid, reason="different wording")
+        assert again["status"] == "already_closed"
+        assert again["closed_at"] == first["closed_at"]
+        assert again["close_reason"] == first["close_reason"]
+
+        other = self._replacement(db_conn, agent_cwd, "ingest")
+        with pytest.raises(ValueError, match="already closed"):
+            self._close(db_conn, hid, other)
+
+    def test_closed_record_stays_out_of_claim_and_release(
+        self, db_conn: sqlite3.Connection, agent_cwd: str
+    ) -> None:
+        hid = self._quarantine(db_conn, agent_cwd, "ingest")
+        rid = self._replacement(db_conn, agent_cwd, "ingest")
+        self._close(db_conn, hid, rid)
+
+        assert claim_handovers(db_conn, consumer_id="ingest", limit=10)["count"] == 0
+        out = release_handovers(db_conn, consumer_id="ingest", ids=[hid])
+        assert out["skipped"] == [hid]
+        assert ack_handovers(db_conn, consumer_id="other", ids=[hid])["acked"] == 0
+
+    def test_original_must_be_quarantined_by_same_consumer(
+        self, db_conn: sqlite3.Connection, agent_cwd: str
+    ) -> None:
+        live = save_handover(db_conn, agent_cwd=agent_cwd, summary="s", body_md="b")[
+            "id"
+        ]
+        rid = self._replacement(db_conn, agent_cwd, "ingest")
+        with pytest.raises(ValueError, match="not quarantined"):
+            self._close(db_conn, live, rid)
+
+        hid = self._quarantine(db_conn, agent_cwd, "ingest-a")
+        rid_b = self._replacement(db_conn, agent_cwd, "ingest-b")
+        with pytest.raises(ValueError, match="different consumer"):
+            self._close(db_conn, hid, rid_b, consumer_id="ingest-b")
+
+    def test_replacement_must_be_processed_by_same_consumer(
+        self, db_conn: sqlite3.Connection, agent_cwd: str
+    ) -> None:
+        hid = self._quarantine(db_conn, agent_cwd, "ingest")
+
+        with pytest.raises(ValueError, match="replacement handover not found"):
+            self._close(db_conn, hid, "missing-id")
+
+        claimed_only = self._replacement(db_conn, agent_cwd, "ingest", ack=False)
+        with pytest.raises(ValueError, match="not been successfully processed"):
+            self._close(db_conn, hid, claimed_only)
+        ack_handovers(db_conn, consumer_id="ingest", ids=[claimed_only])
+
+        by_other = self._replacement(db_conn, agent_cwd, "other")
+        with pytest.raises(ValueError, match="different consumer"):
+            self._close(db_conn, hid, by_other)
+
+        assert list_quarantined_handovers(db_conn, limit=10)["count"] == 1
+
+    def test_replacement_may_come_from_another_agent(
+        self, db_conn: sqlite3.Connection, agent_cwd: str, tmp_path: Path
+    ) -> None:
+        hid = self._quarantine(db_conn, agent_cwd, "ingest")
+        other_cwd = tmp_path / "other"
+        other_cwd.mkdir()
+        register_agent(db_conn, name="other", agent_cwd=str(other_cwd))
+        rid = self._replacement(db_conn, str(other_cwd), "ingest")
+        result = self._close(db_conn, hid, rid)
+        assert result["status"] == "closed"
+        assert result["replacement_handover_id"] == rid
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            ({"reason": "   "}, "reason"),
+            ({"reason": "x" * (_MAX_ERROR_LEN + 1)}, "reason is too long"),
+            ({"consumer_id": ""}, "consumer_id"),
+        ],
+    )
+    def test_incomplete_requests_rejected(
+        self,
+        db_conn: sqlite3.Connection,
+        agent_cwd: str,
+        kwargs: dict[str, str],
+        match: str,
+    ) -> None:
+        hid = self._quarantine(db_conn, agent_cwd, "ingest")
+        rid = self._replacement(db_conn, agent_cwd, "ingest")
+        with pytest.raises(ValueError, match=match):
+            self._close(db_conn, hid, rid, **kwargs)
+        with pytest.raises(ValueError, match="must differ"):
+            self._close(db_conn, hid, hid)
+        with pytest.raises(ValueError, match="handover_id"):
+            self._close(db_conn, " ", rid)
+        assert list_quarantined_handovers(db_conn, limit=10)["count"] == 1
 
 
 # ---------------------------------------------------------------------------

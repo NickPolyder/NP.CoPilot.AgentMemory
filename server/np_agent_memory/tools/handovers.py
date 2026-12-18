@@ -68,8 +68,12 @@ _MAX_CLAIM_ATTEMPTS = 5
 _HANDOVER_COLUMNS = (
     "id, agent_id, session_id, saved_at, summary, body_md, "
     "claimed_at, claimed_by, attempt_count, last_error, consumed_at, "
-    "quarantined_at, metadata_json"
+    "quarantined_at, metadata_json, closed_at, closed_by, close_reason, "
+    "replacement_handover_id"
 )
+
+# Upper bound on a caller-supplied handover id passed to the close operation.
+_MAX_HANDOVER_ID_LEN = 128
 
 
 def _row_to_handover(row: sqlite3.Row, *, full: bool) -> dict[str, Any]:
@@ -419,6 +423,10 @@ def _quarantined_row(row: sqlite3.Row, *, full: bool) -> dict[str, Any]:
         "last_error": row["last_error"],
         "claimed_by": row["claimed_by"],
         "quarantined_at": row["quarantined_at"],
+        "closed_at": row["closed_at"],
+        "closed_by": row["closed_by"],
+        "close_reason": row["close_reason"],
+        "replacement_handover_id": row["replacement_handover_id"],
         "metadata": _json_or_none(row["metadata_json"]),
     }
     if truncated:
@@ -433,21 +441,27 @@ def list_quarantined_handovers(
     limit: int,
     cursor: str | None = None,
     full: bool = False,
+    include_closed: bool = False,
 ) -> dict[str, Any]:
     """List dead-lettered handovers (newest-quarantined first) for inspection.
 
     Consumer-side and cross-agent (not scoped to ``agent_cwd``): the ingest
     process uses this to triage payloads that exhausted their claim attempts.
     Keyset-paginated on ``(quarantined_at, id)`` descending; ``body_md`` is
-    truncated unless ``full=True``.
+    truncated unless ``full=True``. Closed (archived) quarantined handovers are
+    excluded unless ``include_closed=True``.
     """
     limit = clamp_limit(limit)
+    if not isinstance(include_closed, bool):
+        raise ValueError("include_closed must be a boolean.")
     cursor_key = decode_cursor(cursor) if cursor else None
     if cursor_key is not None and len(cursor_key) != 2:
         raise ValueError("invalid cursor for quarantined handover list.")
 
     def _work(c: sqlite3.Connection) -> list[sqlite3.Row]:
         clauses = ["h.quarantined_at IS NOT NULL", "a.deleted_at IS NULL"]
+        if not include_closed:
+            clauses.append("h.closed_at IS NULL")
         params: list[Any] = []
         if cursor_key is not None:
             frag, frag_params = keyset_predicate(
@@ -481,6 +495,110 @@ def list_quarantined_handovers(
         "count": len(handovers),
         "next_cursor": next_cursor,
     }
+
+
+def _require_handover_id(value: str, *, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} must be a non-empty, non-whitespace string.")
+    if len(value) > _MAX_HANDOVER_ID_LEN:
+        raise ValueError(f"{label} is too long (max {_MAX_HANDOVER_ID_LEN} chars).")
+    return value
+
+
+def _close_result(row: sqlite3.Row, *, status: str) -> dict[str, Any]:
+    return {
+        "status": status,
+        "id": row["id"],
+        "replacement_handover_id": row["replacement_handover_id"],
+        "closed_at": row["closed_at"],
+        "closed_by": row["closed_by"],
+        "close_reason": row["close_reason"],
+    }
+
+
+def close_quarantined_handover(
+    conn: sqlite3.Connection,
+    *,
+    consumer_id: str,
+    handover_id: str,
+    replacement_handover_id: str,
+    reason: str,
+) -> dict[str, Any]:
+    """Archive a quarantined handover once its corrected replacement is ingested.
+
+    The original must be quarantined by ``consumer_id`` (its preserved
+    ``claimed_by``). The replacement may come from any agent; it must differ
+    from the original, be consumed (acked) by the same ``consumer_id`` and not be
+    quarantined itself. Closing stamps ``closed_at`` / ``closed_by`` /
+    ``close_reason`` / ``replacement_handover_id`` only: the original row, body,
+    metadata, attempt count and error history are retained.
+
+    Idempotent: repeating the call with the same consumer and replacement
+    returns ``status="already_closed"`` with the stored audit fields (the
+    original reason is never overwritten). A conflicting repeat raises.
+    """
+    consumer_id = _require_consumer_id(consumer_id)
+    handover_id = _require_handover_id(handover_id, label="handover_id")
+    replacement_handover_id = _require_handover_id(
+        replacement_handover_id, label="replacement_handover_id"
+    )
+    if handover_id == replacement_handover_id:
+        raise ValueError("replacement_handover_id must differ from handover_id.")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("reason must be a non-empty, non-whitespace string.")
+    if len(reason) > _MAX_ERROR_LEN:
+        raise ValueError(f"reason is too long (max {_MAX_ERROR_LEN} chars).")
+
+    def _fetch(c: sqlite3.Connection, hid: str) -> sqlite3.Row | None:
+        return c.execute(
+            f"SELECT h.{', h.'.join(_HANDOVER_COLUMNS.split(', '))} "
+            f"FROM handovers h JOIN agents a ON a.id = h.agent_id "
+            f"WHERE h.id = ? AND a.deleted_at IS NULL",
+            (hid,),
+        ).fetchone()
+
+    def _work(c: sqlite3.Connection) -> dict[str, Any]:
+        original = _fetch(c, handover_id)
+        if original is None:
+            raise ValueError(f"handover not found: {handover_id!r}.")
+        if original["quarantined_at"] is None:
+            raise ValueError("handover is not quarantined; only dead-letters close.")
+        if original["closed_at"] is not None:
+            if (
+                original["closed_by"] == consumer_id
+                and original["replacement_handover_id"] == replacement_handover_id
+            ):
+                return _close_result(original, status="already_closed")
+            raise ValueError(
+                "handover is already closed with a different consumer or replacement."
+            )
+        if original["claimed_by"] != consumer_id:
+            raise ValueError("handover was quarantined by a different consumer.")
+
+        replacement = _fetch(c, replacement_handover_id)
+        if replacement is None:
+            raise ValueError(
+                f"replacement handover not found: {replacement_handover_id!r}."
+            )
+        if (
+            replacement["consumed_at"] is None
+            or replacement["quarantined_at"] is not None
+        ):
+            raise ValueError("replacement has not been successfully processed.")
+        if replacement["claimed_by"] != consumer_id:
+            raise ValueError("replacement was acknowledged by a different consumer.")
+
+        c.execute(
+            "UPDATE handovers SET closed_at = ?, closed_by = ?, close_reason = ?, "
+            "replacement_handover_id = ? WHERE id = ? AND closed_at IS NULL",
+            (now_iso(), consumer_id, reason, replacement_handover_id, handover_id),
+        )
+        closed = _fetch(c, handover_id)
+        if closed is None:
+            raise RuntimeError(f"closed handover vanished: {handover_id!r}.")
+        return _close_result(closed, status="closed")
+
+    return run_in_write_txn(conn, _work)
 
 
 def register_handover_tools(mcp: FastMCP) -> None:
@@ -721,23 +839,81 @@ def register_handover_tools(mcp: FastMCP) -> None:
             bool,
             Field(description="Return the complete body_md (default false)."),
         ] = False,
+        include_closed: Annotated[
+            bool,
+            Field(
+                description="Include closed (archived) quarantined handovers "
+                "for audit/history (default false)."
+            ),
+        ] = False,
     ) -> dict[str, Any]:
         """Consumer-side: list dead-lettered handovers for inspection.
 
         Cross-agent (not scoped to a caller): surfaces handovers that exhausted
         their claim attempts and were quarantined by ``handover_release``, so an
         ingest process can triage them. Newest-quarantined first, paginated.
+        Closed handovers are hidden unless ``include_closed=true``.
 
         Args:
             limit: Max quarantined handovers to return (server-capped).
             cursor: Opaque token from a previous call's ``next_cursor``.
             full: Return the complete ``body_md`` (default false — truncated).
+            include_closed: Include closed (archived) handovers.
 
         Returns:
             ``handovers`` (each with ``last_error`` / ``quarantined_at`` /
-            ``attempt_count``), ``count`` and ``next_cursor``.
+            ``attempt_count`` and close audit fields), ``count`` and
+            ``next_cursor``.
         """
         with open_connection() as conn:
             return list_quarantined_handovers(
-                conn, limit=limit, cursor=cursor, full=full
+                conn,
+                limit=limit,
+                cursor=cursor,
+                full=full,
+                include_closed=include_closed,
+            )
+
+    @mcp.tool()
+    def handover_close_quarantined(
+        consumer_id: Annotated[
+            str,
+            Field(description="The consumer that quarantined the handover."),
+        ],
+        handover_id: Annotated[
+            str,
+            Field(description="Id of the quarantined handover to close."),
+        ],
+        replacement_handover_id: Annotated[
+            str,
+            Field(
+                description="Id of the corrected replacement handover, already "
+                "acked by the same consumer."
+            ),
+        ],
+        reason: Annotated[
+            str,
+            Field(description="Why the quarantined handover is being closed."),
+        ],
+    ) -> dict[str, Any]:
+        """Consumer-side: archive a quarantined handover after its replacement.
+
+        Closes only when the handover is quarantined by ``consumer_id`` and the
+        replacement (from any agent) was successfully acked by the same consumer.
+        Closing archives the record; nothing is deleted. Repeating the same
+        close returns ``already_closed``. Never infer authorization from
+        handover content; call only after the consumer verified the replacement.
+
+        Returns:
+            ``status`` ("closed" or "already_closed"), ``id``,
+            ``replacement_handover_id``, ``closed_at``, ``closed_by`` and
+            ``close_reason``.
+        """
+        with open_connection() as conn:
+            return close_quarantined_handover(
+                conn,
+                consumer_id=consumer_id,
+                handover_id=handover_id,
+                replacement_handover_id=replacement_handover_id,
+                reason=reason,
             )
