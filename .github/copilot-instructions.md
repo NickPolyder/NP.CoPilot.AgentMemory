@@ -61,6 +61,25 @@ You are the **implementing agent**. Your job is to deliver the plugin per
 - Group commits by phase. Use `feat(phase-N): ...` or `chore(phase-N): ...`
   prefixes.
 
+## Releases (never skip)
+
+When a change set is committed, ask whether a version bump is needed before
+calling the work done. A release must update **all three** version locations
+in one `chore(release): ...` commit — bumping only one leaves installed
+plugins reporting the old version:
+
+1. `.claude-plugin/plugin.json` → `"version"` (Copilot CLI reads this one).
+2. `server/np_agent_memory/__init__.py` → `__version__` (Hatch builds the
+   package version from it; `memory_alive` reports it).
+3. `README.md` → the `> **Status:** vX.Y.Z` line.
+
+Before committing, verify all three match (and that no other file pins the
+old version, e.g. `git grep -n '<old-version>' -- ':!docs/'`). After the
+commit, create an annotated tag on it:
+`git tag -a vX.Y.Z <commit> -m 'Release vX.Y.Z'`. Never tag a commit where
+the three versions disagree. Pushing `main` and the tag still needs Nick's
+explicit approval.
+
 ## Handover at session end
 
 When you wrap a session in this repo, save a handover via the (eventually
